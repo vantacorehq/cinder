@@ -493,85 +493,77 @@ impl Database {
         let schema = self.catalog.tables.get(&table).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("table '{}' not found", table))
         })?;
-
-        let proj: Vec<usize> = if columns.len() == 1 && columns[0] == "*" {
+        let projection: Vec<usize> = if columns.len() == 1 && columns[0] == "*" {
             (0..schema.columns.len()).collect()
         } else {
             columns
                 .iter()
-                .map(|c| {
+                .map(|column| {
                     schema
                         .columns
                         .iter()
-                        .position(|col| &col.name == c)
+                        .position(|item| &item.name == column)
                         .ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::InvalidInput,
-                                format!("unknown column '{}'", c),
+                                format!("unknown column '{}'", column),
                             )
                         })
                 })
                 .collect::<io::Result<Vec<_>>>()?
         };
 
-        let mut seen = self
-            .tombstones
-            .get(&table)
-            .cloned()
-            .unwrap_or_default();
-        let mut candidates: Vec<(String, Row)> = Vec::new();
-
-        if let Some(mt) = self.memtables.get(&table) {
-            for (pk, row) in mt {
-                if seen.insert(pk.clone()) {
-                    candidates.push((pk.clone(), row.clone()));
-                }
-            }
-        }
-        for run in &self.runs {
-            for (pk, row) in run.scan(&table)? {
-                if seen.insert(pk.clone()) {
-                    candidates.push((pk, row));
-                }
-            }
-        }
-
-        for (_pk, row) in candidates {
-            if let Some(ref pred) = where_clause {
-                if !eval_predicate(pred, &row, schema)? {
+        let rows = self.visible_rows(&table)?;
+        for row in rows.values() {
+            if let Some(predicate) = &where_clause {
+                if !eval_predicate(predicate, row, schema)? {
                     continue;
                 }
             }
-            let projected: Row = proj.iter().map(|&i| row[i].clone()).collect();
-            out.rows.push(projected);
-            if let Some(lim) = limit {
-                if out.rows.len() >= lim {
-                    break;
-                }
+            out.rows.push(projection.iter().map(|index| row[*index].clone()).collect());
+            if limit.is_some_and(|maximum| out.rows.len() >= maximum) {
+                break;
             }
         }
         Ok(())
     }
 
+    /// Materialize the latest visible value for each key. Runs are stored
+    /// newest-first, so replay them oldest-first and then overlay the memtable,
+    /// tombstones, and the active transaction's ordered operations.
+    fn visible_rows(&self, table: &str) -> io::Result<BTreeMap<String, Row>> {
+        let mut visible = BTreeMap::new();
+        for run in self.runs.iter().rev() {
+            for (key, row) in run.scan(table)? {
+                visible.insert(key, row);
+            }
+        }
+        if let Some(memtables) = self.memtables.get(table) {
+            visible.extend(memtables.iter().map(|(key, row)| (key.clone(), row.clone())));
+        }
+        if let Some(deleted) = self.tombstones.get(table) {
+            for key in deleted {
+                visible.remove(key);
+            }
+        }
+        if let Some(transaction) = &self.active {
+            for operation in &transaction.operations {
+                match operation {
+                    TxnOp::Put { table: op_table, pk, row } if op_table == table => {
+                        visible.insert(pk.clone(), row.clone());
+                    }
+                    TxnOp::Delete { table: op_table, pk } if op_table == table => {
+                        visible.remove(pk);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(visible)
+    }
+
     fn get_row(&self, table: &str, pk: &str) -> io::Result<Option<Row>> {
-        if self
-            .tombstones
-            .get(table)
-            .is_some_and(|deleted| deleted.contains(pk))
-        {
-            return Ok(None);
-        }
-        if let Some(mt) = self.memtables.get(table) {
-            if let Some(r) = mt.get(pk) {
-                return Ok(Some(r.clone()));
-            }
-        }
-        for run in &self.runs {
-            if let Some(r) = run.get(table, pk)? {
-                return Ok(Some(r));
-            }
-        }
-        Ok(None)
+        Ok(self.visible_rows(table)?.remove(pk))
     }
 
     fn collect_keys(
@@ -582,38 +574,15 @@ impl Database {
         let schema = self.catalog.tables.get(table).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("table '{}' not found", table))
         })?;
+        let rows = self.visible_rows(table)?;
         let mut keys = Vec::new();
-        let mut seen = self
-            .tombstones
-            .get(table)
-            .cloned()
-            .unwrap_or_default();
-
-        if let Some(mt) = self.memtables.get(table) {
-            for (pk, row) in mt {
-                if seen.insert(pk.clone()) {
-                    if let Some(ref pred) = where_clause {
-                        if eval_predicate(pred, row, schema)? {
-                            keys.push(pk.clone());
-                        }
-                    } else {
-                        keys.push(pk.clone());
-                    }
+        for (key, row) in rows {
+            if let Some(predicate) = where_clause {
+                if !eval_predicate(predicate, &row, schema)? {
+                    continue;
                 }
             }
-        }
-        for run in &self.runs {
-            for (pk, row) in run.scan(table)? {
-                if seen.insert(pk.clone()) {
-                    if let Some(ref pred) = where_clause {
-                        if eval_predicate(pred, &row, schema)? {
-                            keys.push(pk);
-                        }
-                    } else {
-                        keys.push(pk);
-                    }
-                }
-            }
+            keys.push(key);
         }
         Ok(keys)
     }
@@ -632,15 +601,14 @@ impl Database {
         }
         let run_id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
+            .unwrap_or_default()
+            .as_nanos();
         let path = self.dir.join(format!("run-{:020}.sst", run_id));
         let sst = SSTable::build(&path, &self.memtables)?;
         self.runs.insert(0, sst);
         self.memtables.clear();
-        if self.runs.len() > 8 {
-            self.runs.pop();
-        }
+        // Do not discard old runs without a compaction pass: dropping one
+        // here would silently lose keys that only exist in that run.
         Ok(())
     }
 }
