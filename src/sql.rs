@@ -30,17 +30,6 @@ impl fmt::Display for Value {
     }
 }
 
-impl Value {
-    pub fn to_string(&self) -> String {
-        match self {
-            Value::Null => "NULL".into(),
-            Value::Integer(i) => i.to_string(),
-            Value::Text(s) => s.clone(),
-            Value::Real(r) => r.to_string(),
-        }
-    }
-}
-
 pub type Row = Vec<Value>;
 
 #[derive(Debug, Default)]
