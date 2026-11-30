@@ -25,7 +25,7 @@ mod catalog;
 mod txn;
 mod sql;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ pub use txn::TxnId;
 use catalog::Catalog;
 use sql::{parse, Statement};
 use sstable::SSTable;
-use txn::{Txn, TxnState};
+use txn::{Txn, TxnOp, TxnState};
 use wal::{Wal, WalRecord};
 
 /// Maximum rows kept in the memtable before an automatic flush.
@@ -50,6 +50,8 @@ pub struct Database {
     catalog: Catalog,
     /// Active memtables keyed by table name. Each is a BTreeMap of primary-key → row.
     memtables: BTreeMap<String, BTreeMap<String, Row>>,
+    /// Keys deleted after the newest persisted run; retained until a safe checkpoint.
+    tombstones: BTreeMap<String, HashSet<String>>,
     /// Immutable sorted runs on disk, newest first.
     runs: Vec<SSTable>,
     next_txn: u64,
@@ -76,6 +78,7 @@ impl Database {
         // Commit marker. A crash halfway through a transaction must not expose
         // a prefix of its writes.
         let mut memtables: BTreeMap<String, BTreeMap<String, Row>> = BTreeMap::new();
+        let mut tombstones: BTreeMap<String, HashSet<String>> = BTreeMap::new();
         let records = wal.recover()?;
         let next_txn = records
             .iter()
@@ -101,7 +104,7 @@ impl Database {
                     if let Some((pending_id, operations)) = pending.take() {
                         if pending_id == txn_id {
                             for operation in operations {
-                                apply_wal_record(&mut memtables, &mut catalog, &operation);
+                                apply_wal_record(&mut memtables, &mut tombstones, &mut catalog, &operation);
                             }
                         }
                     }
@@ -115,7 +118,7 @@ impl Database {
                     if let Some((_, operations)) = pending.as_mut() {
                         operations.push(operation);
                     } else {
-                        apply_wal_record(&mut memtables, &mut catalog, &operation);
+                        apply_wal_record(&mut memtables, &mut tombstones, &mut catalog, &operation);
                     }
                 }
             }
@@ -144,6 +147,7 @@ impl Database {
             wal,
             catalog,
             memtables,
+            tombstones,
             runs,
             next_txn,
             active: None,
@@ -205,18 +209,18 @@ impl Database {
         }
 
         let write_result = (|| {
-            for (table, pk, row) in &txn.writes {
-                self.wal.append(&WalRecord::Put {
-                    table: table.clone(),
-                    pk: pk.clone(),
-                    row: row.clone(),
-                })?;
-            }
-            for (table, pk) in &txn.deletes {
-                self.wal.append(&WalRecord::Delete {
-                    table: table.clone(),
-                    pk: pk.clone(),
-                })?;
+            for operation in &txn.operations {
+                match operation {
+                    TxnOp::Put { table, pk, row } => self.wal.append(&WalRecord::Put {
+                        table: table.clone(),
+                        pk: pk.clone(),
+                        row: row.clone(),
+                    })?,
+                    TxnOp::Delete { table, pk } => self.wal.append(&WalRecord::Delete {
+                        table: table.clone(),
+                        pk: pk.clone(),
+                    })?,
+                }
             }
             self.wal.append(&WalRecord::Commit { txn_id: txn.id })?;
             self.wal.sync()
@@ -229,15 +233,21 @@ impl Database {
             return Err(error);
         }
 
-        for (table, pk, row) in &txn.writes {
-            self.memtables
-                .entry(table.clone())
-                .or_default()
-                .insert(pk.clone(), row.clone());
-        }
-        for (table, pk) in &txn.deletes {
-            if let Some(memtables) = self.memtables.get_mut(table) {
-                memtables.remove(pk);
+        for operation in &txn.operations {
+            match operation {
+                TxnOp::Put { table, pk, row } => {
+                    self.tombstones.entry(table.clone()).or_default().remove(pk);
+                    self.memtables
+                        .entry(table.clone())
+                        .or_default()
+                        .insert(pk.clone(), row.clone());
+                }
+                TxnOp::Delete { table, pk } => {
+                    if let Some(memtables) = self.memtables.get_mut(table) {
+                        memtables.remove(pk);
+                    }
+                    self.tombstones.entry(table.clone()).or_default().insert(pk.clone());
+                }
             }
         }
         txn.state = TxnState::Committed;
@@ -267,9 +277,19 @@ impl Database {
 
     /// Checkpoint: flush + truncate WAL (after a successful flush).
     pub fn checkpoint(&mut self) -> io::Result<()> {
+        if self.active.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot checkpoint with an active transaction",
+            ));
+        }
         self.flush_memtables()?;
-        self.wal.truncate()?;
         self.catalog.save(self.dir.join("catalog.bin"))?;
+        // Tombstones are not yet encoded in SSTables. Keep the WAL as their
+        // durable source until compaction can persist deletion markers.
+        if self.tombstones.values().all(HashSet::is_empty) {
+            self.wal.truncate()?;
+        }
         Ok(())
     }
 
@@ -361,7 +381,7 @@ impl Database {
                 let row: Row = values;
 
                 if let Some(ref mut txn) = self.active {
-                    txn.writes.push((table, pk, row));
+                    txn.operations.push(TxnOp::Put { table, pk, row });
                     return Ok(1);
                 }
 
@@ -370,6 +390,7 @@ impl Database {
                     pk: pk.clone(),
                     row: row.clone(),
                 })?;
+                self.tombstones.entry(table.clone()).or_default().remove(&pk);
                 self.memtables
                     .entry(table)
                     .or_default()
@@ -382,7 +403,7 @@ impl Database {
                 let mut count = 0;
                 for pk in keys {
                     if let Some(ref mut txn) = self.active {
-                        txn.deletes.push((table.clone(), pk));
+                        txn.operations.push(TxnOp::Delete { table: table.clone(), pk: pk.clone() });
                         count += 1;
                         continue;
                     }
@@ -391,10 +412,10 @@ impl Database {
                         pk: pk.clone(),
                     })?;
                     if let Some(mt) = self.memtables.get_mut(&table) {
-                        if mt.remove(&pk).is_some() {
-                            count += 1;
-                        }
+                        mt.remove(&pk);
                     }
+                    self.tombstones.entry(table.clone()).or_default().insert(pk);
+                    count += 1;
                 }
                 self.maybe_flush()?;
                 Ok(count)
@@ -419,7 +440,7 @@ impl Database {
                         }
                     }
                     if let Some(ref mut txn) = self.active {
-                        txn.writes.push((table.clone(), pk, row));
+                        txn.operations.push(TxnOp::Put { table: table.clone(), pk, row });
                         count += 1;
                         continue;
                     }
@@ -428,6 +449,7 @@ impl Database {
                         pk: pk.clone(),
                         row: row.clone(),
                     })?;
+                    self.tombstones.entry(table.clone()).or_default().remove(&pk);
                     self.memtables
                         .entry(table.clone())
                         .or_default()
@@ -492,7 +514,11 @@ impl Database {
                 .collect::<io::Result<Vec<_>>>()?
         };
 
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = self
+            .tombstones
+            .get(&table)
+            .cloned()
+            .unwrap_or_default();
         let mut candidates: Vec<(String, Row)> = Vec::new();
 
         if let Some(mt) = self.memtables.get(&table) {
@@ -610,11 +636,13 @@ impl Database {
 
 fn apply_wal_record(
     memtables: &mut BTreeMap<String, BTreeMap<String, Row>>,
+    tombstones: &mut BTreeMap<String, HashSet<String>>,
     catalog: &mut Catalog,
     rec: &WalRecord,
 ) {
     match rec {
         WalRecord::Put { table, pk, row } => {
+            tombstones.entry(table.clone()).or_default().remove(pk);
             memtables
                 .entry(table.clone())
                 .or_default()
@@ -624,6 +652,7 @@ fn apply_wal_record(
             if let Some(mt) = memtables.get_mut(table) {
                 mt.remove(pk);
             }
+            tombstones.entry(table.clone()).or_default().insert(pk.clone());
         }
         WalRecord::CreateTable { name, schema } => {
             catalog.tables.insert(name.clone(), schema.clone());
