@@ -303,28 +303,43 @@ impl Wal {
         self.file.read_to_end(&mut buf)?;
         let mut out = Vec::new();
         let mut off = 0usize;
-        while off + 8 <= buf.len() {
+        while off.checked_add(8).is_some_and(|end| end <= buf.len()) {
             let len = match read_u32(&buf, off) {
                 Some(n) => n as usize,
                 None => break,
             };
-            let body_start = off + 4;
+            let body_start = match off.checked_add(4) {
+                Some(value) => value,
+                None => break,
+            };
             let body_end = match body_start.checked_add(len) {
-                Some(n) if n + 4 <= buf.len() => n,
+                Some(value) => value,
+                None => break,
+            };
+            let frame_end = match body_end.checked_add(4) {
+                Some(value) if value <= buf.len() => value,
                 _ => break,
             };
             let stored_crc = match read_u32(&buf, body_end) {
-                Some(c) => c,
+                Some(value) => value,
                 None => break,
             };
             let body = &buf[body_start..body_end];
             if crc32(body) != stored_crc {
                 break;
             }
-            if let Some(rec) = decode_body(body) {
-                out.push(rec);
-            }
-            off = body_end + 4;
+            let Some(record) = decode_body(body) else {
+                break;
+            };
+            out.push(record);
+            off = frame_end;
+        }
+
+        // Never append behind an invalid or torn frame: doing so would make
+        // every later record unreachable on the next recovery pass.
+        if off < buf.len() {
+            self.file.set_len(off as u64)?;
+            self.file.sync_data()?;
         }
         Ok(out)
     }
