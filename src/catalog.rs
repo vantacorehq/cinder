@@ -32,18 +32,12 @@ pub struct Table {
     pub indexes: Vec<IndexDef>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Schema {
     pub tables: BTreeMap<String, Table>,
 }
 
 pub type Catalog = Schema;
-
-impl Default for Catalog {
-    fn default() -> Self {
-        Self { tables: BTreeMap::new() }
-    }
-}
 
 impl Catalog {
     pub fn new() -> Self {
