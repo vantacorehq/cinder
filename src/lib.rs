@@ -186,7 +186,7 @@ impl Database {
         }
         let id = self.next_txn;
         let next_id = id.checked_add(1).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "transaction id space exhausted")
+            io::Error::other("transaction id space exhausted")
         })?;
         self.wal.append(&WalRecord::Begin { txn_id: id })?;
         self.next_txn = next_id;
