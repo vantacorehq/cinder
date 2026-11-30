@@ -276,6 +276,12 @@ impl Database {
     fn exec_stmt(&mut self, stmt: Statement) -> io::Result<usize> {
         match stmt {
             Statement::CreateTable { name, columns } => {
+                if self.active.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "DDL is not allowed inside an active transaction",
+                    ));
+                }
                 if self.catalog.tables.contains_key(&name) {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -300,6 +306,12 @@ impl Database {
                 table,
                 column,
             } => {
+                if self.active.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "DDL is not allowed inside an active transaction",
+                    ));
+                }
                 let t = self
                     .catalog
                     .tables
