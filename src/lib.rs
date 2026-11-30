@@ -554,6 +554,13 @@ impl Database {
     }
 
     fn get_row(&self, table: &str, pk: &str) -> io::Result<Option<Row>> {
+        if self
+            .tombstones
+            .get(table)
+            .is_some_and(|deleted| deleted.contains(pk))
+        {
+            return Ok(None);
+        }
         if let Some(mt) = self.memtables.get(table) {
             if let Some(r) = mt.get(pk) {
                 return Ok(Some(r.clone()));
@@ -576,7 +583,11 @@ impl Database {
             io::Error::new(io::ErrorKind::NotFound, format!("table '{}' not found", table))
         })?;
         let mut keys = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = self
+            .tombstones
+            .get(table)
+            .cloned()
+            .unwrap_or_default();
 
         if let Some(mt) = self.memtables.get(table) {
             for (pk, row) in mt {
