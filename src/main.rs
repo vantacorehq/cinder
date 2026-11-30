@@ -43,7 +43,7 @@ fn main() {
     ];
 
     for sql in &statements {
-        print!("> {}\n", sql);
+        println!("> {}", sql);
         match db.execute(sql) {
             Ok(n) => {
                 if sql.starts_with("SELECT") || sql.starts_with("select") {
