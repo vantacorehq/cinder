@@ -90,7 +90,7 @@ impl Database {
                     && e.path().extension().map(|x| x == "sst").unwrap_or(false)
             })
             .collect();
-        run_files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        run_files.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
         for entry in run_files {
             if let Ok(sst) = SSTable::open(entry.path()) {
                 runs.push(sst);
@@ -203,7 +203,7 @@ impl Database {
     pub fn checkpoint(&mut self) -> io::Result<()> {
         self.flush_memtables()?;
         self.wal.truncate()?;
-        self.catalog.save(&self.dir.join("catalog.bin"))?;
+        self.catalog.save(self.dir.join("catalog.bin"))?;
         Ok(())
     }
 
@@ -226,7 +226,7 @@ impl Database {
                     name: name.clone(),
                     schema: self.catalog.tables[&name].clone(),
                 })?;
-                self.catalog.save(&self.dir.join("catalog.bin"))?;
+                self.catalog.save(self.dir.join("catalog.bin"))?;
                 Ok(0)
             }
             Statement::CreateIndex {
@@ -256,7 +256,7 @@ impl Database {
                     table,
                     column,
                 })?;
-                self.catalog.save(&self.dir.join("catalog.bin"))?;
+                self.catalog.save(self.dir.join("catalog.bin"))?;
                 Ok(0)
             }
             Statement::Insert { table, values } => {
