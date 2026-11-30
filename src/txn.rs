@@ -1,7 +1,4 @@
-//! Simple transaction support.
-//!
-//! Writes are buffered until COMMIT. On ROLLBACK they are discarded.
-//! The WAL records Begin / Commit / Abort for recovery ordering.
+//! Transaction operation buffering for WAL commit.
 
 use crate::sql::Row;
 
@@ -15,13 +12,17 @@ pub enum TxnState {
     Aborted,
 }
 
+#[derive(Debug, Clone)]
+pub enum TxnOp {
+    Put { table: String, pk: String, row: Row },
+    Delete { table: String, pk: String },
+}
+
 pub struct Txn {
     pub id: u64,
     pub state: TxnState,
-    /// Buffered puts: (table, primary key, row)
-    pub writes: Vec<(String, String, Row)>,
-    /// Buffered deletes: (table, primary key)
-    pub deletes: Vec<(String, String)>,
+    /// Ordered operations preserve insert/delete/update ordering at commit.
+    pub operations: Vec<TxnOp>,
 }
 
 impl Txn {
@@ -29,8 +30,7 @@ impl Txn {
         Self {
             id,
             state: TxnState::Open,
-            writes: Vec::new(),
-            deletes: Vec::new(),
+            operations: Vec::new(),
         }
     }
 }
