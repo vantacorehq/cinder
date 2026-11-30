@@ -313,11 +313,11 @@ impl Database {
                     columns,
                     indexes: Vec::new(),
                 };
-                self.catalog.tables.insert(name.clone(), table);
                 self.wal.append(&WalRecord::CreateTable {
                     name: name.clone(),
-                    schema: self.catalog.tables[&name].clone(),
+                    schema: table.clone(),
                 })?;
+                self.catalog.tables.insert(name, table);
                 self.catalog.save(self.dir.join("catalog.bin"))?;
                 Ok(0)
             }
@@ -332,28 +332,30 @@ impl Database {
                         "DDL is not allowed inside an active transaction",
                     ));
                 }
-                let t = self
-                    .catalog
-                    .tables
-                    .get_mut(&table)
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::NotFound, format!("table '{}' not found", table))
-                    })?;
-                if t.indexes.iter().any(|i| i.name == name) {
+                let schema = self.catalog.tables.get(&table).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("table '{}' not found", table))
+                })?;
+                if schema.indexes.iter().any(|index| index.name == name) {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         format!("index '{}' already exists", name),
                     ));
                 }
-                t.indexes.push(IndexDef {
-                    name: name.clone(),
-                    column: column.clone(),
-                });
+                if !schema.columns.iter().any(|item| item.name == column) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unknown index column '{}'", column),
+                    ));
+                }
                 self.wal.append(&WalRecord::CreateIndex {
-                    name,
-                    table,
-                    column,
+                    name: name.clone(),
+                    table: table.clone(),
+                    column: column.clone(),
                 })?;
+                self.catalog.tables.get_mut(&table).expect("validated table").indexes.push(IndexDef {
+                    name,
+                    column,
+                });
                 self.catalog.save(self.dir.join("catalog.bin"))?;
                 Ok(0)
             }
@@ -490,6 +492,9 @@ impl Database {
             return Ok(());
         };
 
+        if limit == Some(0) {
+            return Ok(());
+        }
         let schema = self.catalog.tables.get(&table).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("table '{}' not found", table))
         })?;
