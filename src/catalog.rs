@@ -41,6 +41,12 @@ pub struct Schema {
 
 pub type Catalog = Schema;
 
+impl Default for Catalog {
+    fn default() -> Self {
+        Self { tables: BTreeMap::new() }
+    }
+}
+
 impl Catalog {
     pub fn new() -> Self {
         Self {
