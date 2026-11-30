@@ -72,11 +72,53 @@ impl Database {
             Catalog::new()
         };
 
-        // Recover WAL into memtables.
+        // Replay only autocommit records and transactions with a durable
+        // Commit marker. A crash halfway through a transaction must not expose
+        // a prefix of its writes.
         let mut memtables: BTreeMap<String, BTreeMap<String, Row>> = BTreeMap::new();
         let records = wal.recover()?;
-        for rec in records {
-            apply_wal_record(&mut memtables, &mut catalog, &rec);
+        let next_txn = records
+            .iter()
+            .filter_map(|record| match record {
+                WalRecord::Begin { txn_id }
+                | WalRecord::Commit { txn_id }
+                | WalRecord::Abort { txn_id } => Some(*txn_id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
+        let mut pending: Option<(u64, Vec<WalRecord>)> = None;
+        for record in records {
+            match record {
+                WalRecord::Begin { txn_id } => {
+                    // A nested begin means the previous transaction never
+                    // committed; discard its buffered operations.
+                    pending = Some((txn_id, Vec::new()));
+                }
+                WalRecord::Commit { txn_id } => {
+                    if let Some((pending_id, operations)) = pending.take() {
+                        if pending_id == txn_id {
+                            for operation in operations {
+                                apply_wal_record(&mut memtables, &mut catalog, &operation);
+                            }
+                        }
+                    }
+                }
+                WalRecord::Abort { txn_id } => {
+                    if pending.as_ref().is_some_and(|(pending_id, _)| *pending_id == txn_id) {
+                        pending = None;
+                    }
+                }
+                operation => {
+                    if let Some((_, operations)) = pending.as_mut() {
+                        operations.push(operation);
+                    } else {
+                        apply_wal_record(&mut memtables, &mut catalog, &operation);
+                    }
+                }
+            }
         }
 
         // Load existing sorted runs (newest first by filename).
@@ -103,7 +145,7 @@ impl Database {
             catalog,
             memtables,
             runs,
-            next_txn: 1,
+            next_txn,
             active: None,
         })
     }
@@ -139,58 +181,82 @@ impl Database {
             ));
         }
         let id = self.next_txn;
-        self.next_txn += 1;
-        self.active = Some(Txn::new(id));
+        let next_id = id.checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Other, "transaction id space exhausted")
+        })?;
         self.wal.append(&WalRecord::Begin { txn_id: id })?;
+        self.next_txn = next_id;
+        self.active = Some(Txn::new(id));
         Ok(TxnId(id))
     }
 
     /// Commit the current transaction.
     pub fn commit(&mut self) -> io::Result<()> {
-        let txn = self
+        let mut txn = self
             .active
             .take()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no active transaction"))?;
         if txn.state != TxnState::Open {
+            self.active = Some(txn);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "transaction is not open",
             ));
         }
-        for (table, pk, row) in txn.writes {
-            self.wal.append(&WalRecord::Put {
-                table: table.clone(),
-                pk: pk.clone(),
-                row: row.clone(),
-            })?;
-            self.memtables
-                .entry(table)
-                .or_default()
-                .insert(pk, row);
+
+        let write_result = (|| {
+            for (table, pk, row) in &txn.writes {
+                self.wal.append(&WalRecord::Put {
+                    table: table.clone(),
+                    pk: pk.clone(),
+                    row: row.clone(),
+                })?;
+            }
+            for (table, pk) in &txn.deletes {
+                self.wal.append(&WalRecord::Delete {
+                    table: table.clone(),
+                    pk: pk.clone(),
+                })?;
+            }
+            self.wal.append(&WalRecord::Commit { txn_id: txn.id })?;
+            self.wal.sync()
+        })();
+
+        if let Err(error) = write_result {
+            // No in-memory mutation is published until the commit marker is
+            // durable. Keep the transaction available for explicit rollback.
+            self.active = Some(txn);
+            return Err(error);
         }
-        for (table, pk) in txn.deletes {
-            self.wal.append(&WalRecord::Delete {
-                table: table.clone(),
-                pk: pk.clone(),
-            })?;
-            if let Some(mt) = self.memtables.get_mut(&table) {
-                mt.remove(&pk);
+
+        for (table, pk, row) in &txn.writes {
+            self.memtables
+                .entry(table.clone())
+                .or_default()
+                .insert(pk.clone(), row.clone());
+        }
+        for (table, pk) in &txn.deletes {
+            if let Some(memtables) = self.memtables.get_mut(table) {
+                memtables.remove(pk);
             }
         }
-        self.wal.append(&WalRecord::Commit { txn_id: txn.id })?;
-        self.wal.sync()?;
+        txn.state = TxnState::Committed;
         self.maybe_flush()?;
         Ok(())
     }
 
     /// Roll back the current transaction.
     pub fn rollback(&mut self) -> io::Result<()> {
-        let txn = self
+        let mut txn = self
             .active
             .take()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no active transaction"))?;
-        self.wal.append(&WalRecord::Abort { txn_id: txn.id })?;
-        let _ = txn;
+        if let Err(error) = self.wal.append(&WalRecord::Abort { txn_id: txn.id }) {
+            self.active = Some(txn);
+            return Err(error);
+        }
+        self.wal.sync()?;
+        txn.state = TxnState::Aborted;
         Ok(())
     }
 
