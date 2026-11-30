@@ -5,8 +5,6 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use crate::sql::Value;
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColumnType {
     Integer,
@@ -160,22 +158,4 @@ fn read_str(buf: &[u8], off: &mut usize) -> io::Result<String> {
     let s = String::from_utf8_lossy(&buf[*off..*off + len]).into_owned();
     *off += len;
     Ok(s)
-}
-
-/// Helper used by SQL layer when materialising typed values.
-pub fn parse_value(s: &str, ty: &ColumnType) -> Value {
-    match ty {
-        ColumnType::Integer => s
-            .parse::<i64>()
-            .map(Value::Integer)
-            .unwrap_or(Value::Null),
-        ColumnType::Real => s
-            .parse::<f64>()
-            .map(Value::Real)
-            .unwrap_or(Value::Null),
-        ColumnType::Text => {
-            let t = s.trim_matches('\'');
-            Value::Text(t.to_string())
-        }
-    }
 }
