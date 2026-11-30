@@ -762,4 +762,81 @@ mod tests {
             .any(|i| i.name == "idx_email"));
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn uncommitted_transaction_is_discarded_after_reopen() {
+        let dir = tmp_dir();
+        {
+            let mut db = Database::open(&dir).unwrap();
+            db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+            db.begin().unwrap();
+            db.execute("INSERT INTO t VALUES (1, 'not-durable')").unwrap();
+        }
+
+        let mut db = Database::open(&dir).unwrap();
+        let rows = db.query("SELECT id FROM t WHERE id = 1").unwrap();
+        assert!(rows.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn committed_transaction_recovers_after_reopen() {
+        let dir = tmp_dir();
+        {
+            let mut db = Database::open(&dir).unwrap();
+            db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+            db.begin().unwrap();
+            db.execute("INSERT INTO t VALUES (2, 'committed')").unwrap();
+            db.commit().unwrap();
+        }
+
+        let mut db = Database::open(&dir).unwrap();
+        let rows = db.query("SELECT v FROM t WHERE id = 2").unwrap();
+        assert_eq!(rows, vec![vec![Value::Text("committed".into())]]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_truncates_torn_tail_before_later_appends() {
+        let dir = tmp_dir();
+        {
+            let mut db = Database::open(&dir).unwrap();
+            db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+            db.execute("INSERT INTO t VALUES (1, 'before')").unwrap();
+        }
+
+        let wal_path = dir.join("cinder.wal");
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+            file.write_all(&[0x20, 0x00, 0x00]).unwrap();
+            file.sync_all().unwrap();
+        }
+
+        {
+            let mut db = Database::open(&dir).unwrap();
+            db.execute("INSERT INTO t VALUES (2, 'after')").unwrap();
+        }
+
+        let mut db = Database::open(&dir).unwrap();
+        let rows = db.query("SELECT v FROM t WHERE id = 2").unwrap();
+        assert_eq!(rows, vec![vec![Value::Text("after".into())]]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transaction_ids_continue_after_reopen() {
+        let dir = tmp_dir();
+        let first_id = {
+            let mut db = Database::open(&dir).unwrap();
+            let id = db.begin().unwrap();
+            db.rollback().unwrap();
+            id.0
+        };
+        let mut db = Database::open(&dir).unwrap();
+        let next_id = db.begin().unwrap().0;
+        assert!(next_id > first_id);
+        db.rollback().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
