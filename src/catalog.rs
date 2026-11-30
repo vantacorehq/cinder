@@ -1,7 +1,7 @@
 //! Table schemas, columns and secondary index definitions.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -73,9 +73,15 @@ impl Catalog {
                 write_str(&mut buf, &idx.column);
             }
         }
-        let mut f = File::create(path)?;
-        f.write_all(&buf)?;
-        f.sync_all()?;
+        let target = path.as_ref();
+        let temporary = target.with_extension("catalog-tmp");
+        let mut file = File::create(&temporary)?;
+        file.write_all(&buf)?;
+        file.sync_all()?;
+        fs::rename(&temporary, target)?;
+        if let Some(parent) = target.parent() {
+            File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 
