@@ -272,21 +272,17 @@ fn decode_body(body: &[u8]) -> Option<WalRecord> {
 
 pub struct Wal {
     file: File,
-    path: String,
 }
 
 impl Wal {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let path_ref = path.as_ref();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            .open(path_ref)?;
-        Ok(Self {
-            file,
-            path: path_ref.to_string_lossy().into_owned(),
-        })
+            .truncate(false)
+            .open(path)?;
+        Ok(Self { file })
     }
 
     pub fn append(&mut self, rec: &WalRecord) -> io::Result<()> {
