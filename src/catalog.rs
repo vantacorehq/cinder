@@ -79,9 +79,11 @@ impl Catalog {
         file.write_all(&buf)?;
         file.sync_all()?;
         fs::rename(&temporary, target)?;
-        if let Some(parent) = target.parent() {
-            File::open(parent)?.sync_all()?;
-        }
+        let parent = target
+            .parent()
+            .filter(|directory| !directory.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(parent)?.sync_all()?;
         Ok(())
     }
 
