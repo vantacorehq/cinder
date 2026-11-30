@@ -287,9 +287,14 @@ impl Wal {
 
     pub fn append(&mut self, rec: &WalRecord) -> io::Result<()> {
         let frame = encode_record(rec);
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(&frame)?;
-        self.file.sync_data()?;
+        let start = self.file.seek(SeekFrom::End(0))?;
+        if let Err(error) = self.file.write_all(&frame).and_then(|_| self.file.sync_data()) {
+            // Roll back a partial append in the current process. Crash-time
+            // partial writes are repaired by recover() on the next open.
+            let _ = self.file.set_len(start);
+            let _ = self.file.sync_data();
+            return Err(error);
+        }
         Ok(())
     }
 
