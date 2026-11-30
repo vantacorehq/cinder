@@ -852,4 +852,64 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn delete_tombstone_hides_flushed_rows_after_reopen() {
+        let dir = tmp_dir();
+        {
+            let mut db = Database::open(&dir).unwrap();
+            db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+            db.execute("INSERT INTO t VALUES (1, 'old')").unwrap();
+            db.flush().unwrap();
+            assert_eq!(db.execute("DELETE FROM t WHERE id = 1").unwrap(), 1);
+            db.checkpoint().unwrap();
+        }
+
+        let mut db = Database::open(&dir).unwrap();
+        assert!(db.query("SELECT id FROM t WHERE id = 1").unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transaction_preserves_delete_then_insert_order() {
+        let dir = tmp_dir();
+        let mut db = Database::open(&dir).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'old')").unwrap();
+        db.flush().unwrap();
+        db.begin().unwrap();
+        db.execute("DELETE FROM t WHERE id = 1").unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'new')").unwrap();
+        db.commit().unwrap();
+        let rows = db.query("SELECT v FROM t WHERE id = 1").unwrap();
+        assert_eq!(rows, vec![vec![Value::Text("new".into())]]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transaction_preserves_insert_then_delete_order() {
+        let dir = tmp_dir();
+        let mut db = Database::open(&dir).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        db.begin().unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'temporary')").unwrap();
+        db.execute("DELETE FROM t WHERE id = 1").unwrap();
+        db.commit().unwrap();
+        assert!(db.query("SELECT id FROM t WHERE id = 1").unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transaction_reads_its_own_writes_and_updates() {
+        let dir = tmp_dir();
+        let mut db = Database::open(&dir).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        db.begin().unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'before')").unwrap();
+        db.execute("UPDATE t SET v = 'after' WHERE id = 1").unwrap();
+        let rows = db.query("SELECT v FROM t WHERE id = 1").unwrap();
+        assert_eq!(rows, vec![vec![Value::Text("after".into())]]);
+        db.commit().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
