@@ -12,7 +12,7 @@ use crate::sql::{Row, Value};
 
 pub struct SSTable {
     path: PathBuf,
-    /// In-memory index for the current process: table → (pk → offset).
+    /// In-memory index for the current process: table → (pk → byte range).
     /// Rebuilt on open. Fine for demo-scale data.
     index: BTreeMap<String, BTreeMap<String, (u64, u64)>>,
 }
@@ -59,7 +59,7 @@ impl SSTable {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        let mut index: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        let mut index: BTreeMap<String, BTreeMap<String, (u64, u64)>> = BTreeMap::new();
         for (table, rows) in memtables {
             for (pk, row) in rows {
                 let offset = file.stream_position()?;
@@ -92,9 +92,13 @@ impl SSTable {
         let mut buf = vec![0; length];
         file.read_exact(&mut buf)?;
         let mut off = 0usize;
-        let _ = read_str(&buf, &mut off);
-        let _ = read_str(&buf, &mut off);
-        Ok(read_row(&buf, &mut off))
+        read_str(&buf, &mut off).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid SSTable table field"))?;
+        read_str(&buf, &mut off).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid SSTable key field"))?;
+        let row = read_row(&buf, &mut off).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid SSTable row"))?;
+        if off != buf.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing bytes in SSTable record"));
+        }
+        Ok(Some(row))
     }
 
     pub fn scan(&self, table: &str) -> io::Result<Vec<(String, Row)>> {
