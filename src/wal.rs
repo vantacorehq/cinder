@@ -207,14 +207,17 @@ fn decode_body(body: &[u8]) -> Option<WalRecord> {
     let record = match tag {
         1 => {
             let id = read_u64(body, off)?;
+            off += 8;
             Some(WalRecord::Begin { txn_id: id })
         }
         2 => {
             let id = read_u64(body, off)?;
+            off += 8;
             Some(WalRecord::Commit { txn_id: id })
         }
         3 => {
             let id = read_u64(body, off)?;
+            off += 8;
             Some(WalRecord::Abort { txn_id: id })
         }
         4 => {
