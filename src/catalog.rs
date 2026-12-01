@@ -97,7 +97,7 @@ impl Catalog {
             let mut columns = Vec::with_capacity(ncols);
             for _ in 0..ncols {
                 let cname = read_str(&buf, &mut off)?;
-                let ty = match buf[off] {
+                let ty = match *buf.get(off).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "catalog column type"))? {
                     1 => ColumnType::Integer,
                     2 => ColumnType::Text,
                     3 => ColumnType::Real,
@@ -109,7 +109,11 @@ impl Catalog {
                     }
                 };
                 off += 1;
-                let pk = buf[off] == 1;
+                let pk = match *buf.get(off).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "catalog primary-key flag"))? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid catalog primary-key flag")),
+                };
                 off += 1;
                 columns.push(Column {
                     name: cname,
@@ -153,20 +157,18 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
 }
 
 fn read_u32(buf: &[u8], off: &mut usize) -> io::Result<u32> {
-    if *off + 4 > buf.len() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "catalog"));
-    }
-    let v = u32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap());
-    *off += 4;
+    let end = off.checked_add(4).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "catalog offset overflow"))?;
+    let bytes = buf.get(*off..end).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "catalog"))?;
+    let v = u32::from_le_bytes(bytes.try_into().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid catalog integer"))?);
+    *off = end;
     Ok(v)
 }
 
 fn read_str(buf: &[u8], off: &mut usize) -> io::Result<String> {
     let len = read_u32(buf, off)? as usize;
-    if *off + len > buf.len() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "catalog str"));
-    }
-    let s = String::from_utf8(buf[*off..*off + len].to_vec()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in catalog"))?;
-    *off += len;
+    let end = off.checked_add(len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "catalog string length overflow"))?;
+    let bytes = buf.get(*off..end).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "catalog str"))?;
+    let s = String::from_utf8(bytes.to_vec()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in catalog"))?;
+    *off = end;
     Ok(s)
 }
