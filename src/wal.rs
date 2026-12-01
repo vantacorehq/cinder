@@ -365,3 +365,42 @@ impl Wal {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transaction_markers_decode_with_exact_payload_consumption() {
+        for record in [
+            WalRecord::Begin { txn_id: 17 },
+            WalRecord::Commit { txn_id: 17 },
+            WalRecord::Abort { txn_id: 17 },
+        ] {
+            let frame = encode_record(&record);
+            let len = read_u32(&frame, 0).unwrap() as usize;
+            let decoded = decode_body(&frame[4..4 + len]).unwrap();
+            match (record, decoded) {
+                (WalRecord::Begin { txn_id: a }, WalRecord::Begin { txn_id: b })
+                | (WalRecord::Commit { txn_id: a }, WalRecord::Commit { txn_id: b })
+                | (WalRecord::Abort { txn_id: a }, WalRecord::Abort { txn_id: b }) => assert_eq!(a, b),
+                _ => panic!("transaction marker changed during WAL roundtrip"),
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_trailing_bytes_and_invalid_utf8() {
+        let mut body = vec![1];
+        body.extend_from_slice(&1u64.to_le_bytes());
+        body.push(0xff);
+        assert!(decode_body(&body).is_none());
+
+        let mut invalid_string = vec![4];
+        invalid_string.extend_from_slice(&1u32.to_le_bytes());
+        invalid_string.push(0xff);
+        invalid_string.extend_from_slice(&0u32.to_le_bytes());
+        invalid_string.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_body(&invalid_string).is_none());
+    }
+}
