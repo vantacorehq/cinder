@@ -543,6 +543,9 @@ impl Database {
     /// newest-first, so replay them oldest-first and then overlay the memtable,
     /// tombstones, and the active transaction's ordered operations.
     fn visible_rows(&self, table: &str) -> io::Result<BTreeMap<String, Row>> {
+        let schema = self.catalog.tables.get(table).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("table '{}' not found", table))
+        })?;
         let mut visible = BTreeMap::new();
         for run in self.runs.iter().rev() {
             for (key, row) in run.scan(table)? {
@@ -568,6 +571,15 @@ impl Database {
                     }
                     _ => {}
                 }
+            }
+        }
+        for (key, row) in &visible {
+            validate_row(schema, row).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "stored row violates table schema")
+            })?;
+            let pk_index = schema.columns.iter().position(|column| column.primary_key).unwrap_or(0);
+            if row[pk_index].to_string() != *key {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "stored row primary key does not match its index key"));
             }
         }
         Ok(visible)
