@@ -25,6 +25,7 @@ impl SSTable {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
         let mut off = 0usize;
+        let mut previous_key: Option<(String, String)> = None;
         while off < buf.len() {
             let start = off as u64;
             let table = read_str(&buf, &mut off).ok_or_else(|| {
@@ -36,6 +37,11 @@ impl SSTable {
             read_row(&buf, &mut off).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "truncated or invalid SSTable row")
             })?;
+            let current_key = (table.clone(), pk.clone());
+            if previous_key.as_ref().is_some_and(|previous| previous >= &current_key) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "SSTable keys are not strictly sorted"));
+            }
+            previous_key = Some(current_key);
             index
                 .entry(table)
                 .or_default()
