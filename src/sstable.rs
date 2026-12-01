@@ -51,8 +51,7 @@ impl SSTable {
         let path = path.as_ref().to_path_buf();
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&path)?;
         let mut index: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
         for (table, rows) in memtables {
@@ -68,6 +67,9 @@ impl SSTable {
             }
         }
         file.sync_all()?;
+        let parent = path.parent().filter(|directory| !directory.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(parent)?.sync_all()?;
         Ok(Self { path, index })
     }
 
