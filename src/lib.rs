@@ -744,6 +744,50 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_primary_keys_and_type_mismatches() {
+        let dir = tmp_dir();
+        let mut db = Database::open(&dir).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'first')").unwrap();
+        assert_eq!(db.execute("INSERT INTO t VALUES (1, 'second')").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(db.execute("INSERT INTO t VALUES ('wrong', 'value')").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(db.query("SELECT name FROM t WHERE id = 1").unwrap()[0][0], Value::Text("first".into()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_unknown_and_primary_key_updates() {
+        let dir = tmp_dir();
+        let mut db = Database::open(&dir).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'first')").unwrap();
+        assert_eq!(db.execute("UPDATE t SET missing = 'x' WHERE id = 1").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(db.execute("UPDATE t SET id = 2 WHERE id = 1").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let rows = db.query("SELECT id FROM t WHERE id = 1").unwrap();
+        assert_eq!(rows[0][0], Value::Integer(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_sstable_fails_open_instead_of_silently_dropping_rows() {
+        let dir = tmp_dir();
+        {
+            let mut db = Database::open(&dir).unwrap();
+            db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+            db.execute("INSERT INTO t VALUES (1, 'durable')").unwrap();
+            db.flush().unwrap();
+        }
+        let run = fs::read_dir(&dir).unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "sst"))
+            .unwrap();
+        let file = fs::OpenOptions::new().write(true).open(run.path()).unwrap();
+        file.set_len(2).unwrap();
+        assert_eq!(Database::open(&dir).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn create_insert_select() {
         let dir = tmp_dir();
         let mut db = Database::open(&dir).unwrap();
