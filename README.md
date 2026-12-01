@@ -11,11 +11,11 @@ Nothing is durable until the WAL record has been written and `sync_data` has ret
 - **WAL** — length-prefixed CRC32 frames, one `sync_data` per durable mutation
 - **Memtable** — ordered `BTreeMap` per table
 - **Sorted runs** — immutable SSTables flushed from the memtable
-- **Catalog** — tables, typed columns, secondary index declarations
+- **Catalog** — tables, typed columns, persisted secondary-index declarations
 - **Transactions** — `BEGIN` / `COMMIT` / `ROLLBACK` with buffered writes
 - **SQL subset** — `CREATE TABLE`, `CREATE INDEX`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`
 
-No network. No external crates. One process, one directory.
+No network. No external crates. One process per database directory; concurrent multi-process access is not supported.
 
 ## Quick start
 
@@ -36,9 +36,10 @@ assert_eq!(rows[0][1].to_string(), "alice");
 
 ```sh
 cargo test
-cargo run
-cargo run -- /tmp/cinder-demo
+cargo run -- ./my-database
 ```
+
+The binary starts an interactive SQL shell. Enter one statement per line and use `.quit` to exit. The default data directory is `cinder_data`.
 
 ## Rules
 
