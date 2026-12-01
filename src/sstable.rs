@@ -143,7 +143,7 @@ fn read_u32(buf: &[u8], off: &mut usize) -> Option<u32> {
 fn read_str(buf: &[u8], off: &mut usize) -> Option<String> {
     let len = read_u32(buf, off)? as usize;
     let end = off.checked_add(len)?;
-    let s = String::from_utf8_lossy(buf.get(*off..end)?).into_owned();
+    let s = String::from_utf8(buf.get(*off..end)?.to_vec()).ok()?;
     *off = end;
     Some(s)
 }
@@ -174,6 +174,9 @@ fn read_value(buf: &[u8], off: &mut usize) -> Option<Value> {
 
 fn read_row(buf: &[u8], off: &mut usize) -> Option<Row> {
     let n = read_u32(buf, off)? as usize;
+    if n > buf.len().saturating_sub(*off) {
+        return None;
+    }
     let mut row = Vec::with_capacity(n);
     for _ in 0..n {
         row.push(read_value(buf, off)?);
