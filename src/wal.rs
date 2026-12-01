@@ -156,7 +156,7 @@ fn read_str(buf: &[u8], off: &mut usize) -> Option<String> {
     let len = read_u32(buf, *off)? as usize;
     *off += 4;
     let end = off.checked_add(len)?;
-    let s = String::from_utf8_lossy(buf.get(*off..end)?).into_owned();
+    let s = String::from_utf8(buf.get(*off..end)?.to_vec()).ok()?;
     *off = end;
     Some(s)
 }
@@ -188,6 +188,9 @@ fn read_value(buf: &[u8], off: &mut usize) -> Option<Value> {
 fn read_row(buf: &[u8], off: &mut usize) -> Option<Row> {
     let n = read_u32(buf, *off)? as usize;
     *off += 4;
+    if n > buf.len().saturating_sub(*off) {
+        return None;
+    }
     let mut row = Vec::with_capacity(n);
     for _ in 0..n {
         row.push(read_value(buf, off)?);
@@ -229,6 +232,9 @@ fn decode_body(body: &[u8]) -> Option<WalRecord> {
             let name = read_str(body, &mut off)?;
             let n = read_u32(body, off)? as usize;
             off += 4;
+            if n > body.len().saturating_sub(off) / 6 {
+                return None;
+            }
             let mut columns = Vec::with_capacity(n);
             for _ in 0..n {
                 let cname = read_str(body, &mut off)?;
