@@ -622,11 +622,18 @@ impl Database {
         if self.memtables.values().all(|m| m.is_empty()) {
             return Ok(());
         }
-        let run_id = std::time::SystemTime::now()
+        let mut run_id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
+            .map_err(|error| io::Error::other(error.to_string()))?
             .as_nanos();
-        let path = self.dir.join(format!("run-{:020}.sst", run_id));
+        let path = loop {
+            let candidate = self.dir.join(format!("run-{:020}.sst", run_id));
+            if !candidate.exists() {
+                break candidate;
+            }
+            run_id = run_id.checked_add(1)
+                .ok_or_else(|| io::Error::other("SSTable run identifier space exhausted"))?;
+        };
         let sst = SSTable::build(&path, &self.memtables)?;
         self.runs.insert(0, sst);
         self.memtables.clear();
