@@ -377,7 +377,11 @@ impl Database {
                     .iter()
                     .position(|c| c.primary_key)
                     .unwrap_or(0);
+                validate_row(&schema, &values)?;
                 let pk = values[pk_idx].to_string();
+                if self.get_row(&table, &pk)?.is_some() {
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, "duplicate primary key"));
+                }
                 let row: Row = values;
 
                 if let Some(ref mut txn) = self.active {
@@ -435,9 +439,13 @@ impl Database {
                         .get_row(&table, &pk)?
                         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "row vanished"))?;
                     for (col, val) in &assignments {
-                        if let Some(idx) = schema.columns.iter().position(|c| &c.name == col) {
-                            row[idx] = val.clone();
+                        let idx = schema.columns.iter().position(|c| &c.name == col)
+                            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("unknown column '{}'", col)))?;
+                        if schema.columns[idx].primary_key {
+                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "updating a primary key is not supported"));
                         }
+                        validate_value(&schema.columns[idx].ty, val, false)?;
+                        row[idx] = val.clone();
                     }
                     if let Some(ref mut txn) = self.active {
                         txn.operations.push(TxnOp::Put { table: table.clone(), pk, row });
@@ -613,6 +621,28 @@ impl Database {
         // Do not discard old runs without a compaction pass: dropping one
         // here would silently lose keys that only exist in that run.
         Ok(())
+    }
+}
+
+fn validate_row(schema: &Table, row: &Row) -> io::Result<()> {
+    if row.len() != schema.columns.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "column count mismatch"));
+    }
+    for (column, value) in schema.columns.iter().zip(row) {
+        validate_value(&column.ty, value, column.primary_key)?;
+    }
+    Ok(())
+}
+
+fn validate_value(ty: &ColumnType, value: &Value, primary_key: bool) -> io::Result<()> {
+    let valid = match value {
+        Value::Null => !primary_key,
+        Value::Integer(_) => *ty == ColumnType::Integer,
+        Value::Text(_) => *ty == ColumnType::Text,
+        Value::Real(_) => *ty == ColumnType::Real,
+    };
+    if valid { Ok(()) } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "value does not match column type or primary-key constraint"))
     }
 }
 
