@@ -1,4 +1,4 @@
-//! Cinder demo — interactive-ish runner and crash-recovery illustration.
+//! Cinder command-line SQL shell.
 
 use cinder::Database;
 use std::env;
@@ -6,90 +6,66 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    let dir = if args.len() > 1 {
-        PathBuf::from(&args[1])
-    } else {
-        PathBuf::from("cinder_data")
-    };
+    if let Err(error) = run() {
+        eprintln!("cinder: {error}");
+        std::process::exit(1);
+    }
+}
 
-    println!("cinder — crash-safe embedded SQL");
-    println!("data directory: {}", dir.display());
-    println!();
+fn run() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref().is_some_and(|arg| arg == "--help" || arg == "-h") {
+        println!("Cinder — embedded SQL database\n\nUSAGE:\n    cinder [DATA_DIRECTORY]\n\nCOMMANDS:\n    .quit, .exit    Exit the shell");
+        return Ok(());
+    }
+    if args.next().is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected at most one data directory"));
+    }
+    let dir = first.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cinder_data"));
+    let mut db = Database::open(&dir)?;
+    println!("Cinder SQL shell — {}", dir.display());
+    println!("Enter one supported SQL statement per line; use .quit to exit.");
 
-    let mut db = match Database::open(&dir) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("open failed: {}", e);
-            std::process::exit(1);
+    let stdin = io::stdin();
+    let mut line = String::new();
+    loop {
+        print!("cinder> ");
+        io::stdout().flush()?;
+        line.clear();
+        if stdin.read_line(&mut line)? == 0 {
+            break;
         }
-    };
+        let statement = line.trim();
+        if statement.is_empty() {
+            continue;
+        }
+        if matches!(statement, ".quit" | ".exit") {
+            break;
+        }
 
-    // Demo sequence
-    let statements = [
-        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
-        "CREATE INDEX idx_email ON users (email)",
-        "INSERT INTO users VALUES (1, 'alice', 'alice@example.com')",
-        "INSERT INTO users VALUES (2, 'bob', 'bob@example.com')",
-        "INSERT INTO users VALUES (3, 'carol', 'carol@example.com')",
-        "BEGIN",
-        "INSERT INTO users VALUES (4, 'dave', 'dave@example.com')",
-        "UPDATE users SET name = 'Alice' WHERE id = 1",
-        "COMMIT",
-        "SELECT id, name, email FROM users",
-        "SELECT name FROM users WHERE id = 2",
-        "DELETE FROM users WHERE id = 3",
-        "SELECT id, name FROM users",
-    ];
-
-    for sql in &statements {
-        println!("> {}", sql);
-        match db.execute(sql) {
-            Ok(n) => {
-                if sql.starts_with("SELECT") || sql.starts_with("select") {
-                    match db.query(sql) {
-                        Ok(rows) => {
-                            for row in &rows {
-                                let cells: Vec<String> =
-                                    row.iter().map(|v| v.to_string()).collect();
-                                println!("  {}", cells.join(" | "));
-                            }
-                            println!("  ({} rows)", rows.len());
-                        }
-                        Err(e) => println!("  query error: {}", e),
+        let is_select = statement
+            .trim_start()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SELECT"));
+        if is_select {
+            match db.query(statement) {
+                Ok(rows) => {
+                    for row in &rows {
+                        let cells: Vec<String> = row.iter().map(ToString::to_string).collect();
+                        println!("{}", cells.join(" | "));
                     }
-                } else {
-                    println!("  ok ({})", n);
+                    println!("({} rows)", rows.len());
                 }
+                Err(error) => eprintln!("error: {error}"),
             }
-            Err(e) => println!("  error: {}", e),
-        }
-    }
-
-    println!();
-    println!("checkpoint…");
-    if let Err(e) = db.checkpoint() {
-        eprintln!("checkpoint failed: {}", e);
-    } else {
-        println!("  done");
-    }
-
-    println!();
-    println!("re-open to prove recovery…");
-    drop(db);
-    let mut db2 = Database::open(&dir).expect("re-open");
-    match db2.query("SELECT id, name FROM users ORDER BY id") {
-        Ok(rows) => {
-            // ORDER BY not implemented — just show what we have
-            for row in &rows {
-                let cells: Vec<String> = row.iter().map(|v| v.to_string()).collect();
-                println!("  recovered: {}", cells.join(" | "));
+        } else {
+            match db.execute(statement) {
+                Ok(affected) => println!("ok ({affected})"),
+                Err(error) => eprintln!("error: {error}"),
             }
         }
-        Err(e) => println!("  recovery query error: {}", e),
     }
-
-    println!();
-    println!("cinder ready. Data lives in {}", dir.display());
-    let _ = io::stdout().flush();
+    println!("bye");
+    Ok(())
 }
