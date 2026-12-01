@@ -27,17 +27,15 @@ impl SSTable {
         let mut off = 0usize;
         while off < buf.len() {
             let start = off as u64;
-            let table = match read_str(&buf, &mut off) {
-                Some(t) => t,
-                None => break,
-            };
-            let pk = match read_str(&buf, &mut off) {
-                Some(p) => p,
-                None => break,
-            };
-            if read_row(&buf, &mut off).is_none() {
-                break;
-            }
+            let table = read_str(&buf, &mut off).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "truncated SSTable table name")
+            })?;
+            let pk = read_str(&buf, &mut off).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "truncated SSTable primary key")
+            })?;
+            read_row(&buf, &mut off).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "truncated or invalid SSTable row")
+            })?;
             index
                 .entry(table)
                 .or_default()
