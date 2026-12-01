@@ -14,14 +14,14 @@ pub struct SSTable {
     path: PathBuf,
     /// In-memory index for the current process: table → (pk → offset).
     /// Rebuilt on open. Fine for demo-scale data.
-    index: BTreeMap<String, BTreeMap<String, u64>>,
+    index: BTreeMap<String, BTreeMap<String, (u64, u64)>>,
 }
 
 impl SSTable {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
-        let mut index: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        let mut index: BTreeMap<String, BTreeMap<String, (u64, u64)>> = BTreeMap::new();
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
         let mut off = 0usize;
@@ -45,7 +45,7 @@ impl SSTable {
             index
                 .entry(table)
                 .or_default()
-                .insert(pk, start);
+                .insert(pk, (start, off as u64));
         }
         Ok(Self { path, index })
     }
@@ -66,10 +66,11 @@ impl SSTable {
                 write_str(&mut file, table)?;
                 write_str(&mut file, pk)?;
                 write_row(&mut file, row)?;
+                let end = file.stream_position()?;
                 index
                     .entry(table.clone())
                     .or_default()
-                    .insert(pk.clone(), offset);
+                    .insert(pk.clone(), (offset, end));
             }
         }
         file.sync_all()?;
@@ -80,14 +81,16 @@ impl SSTable {
     }
 
     pub fn get(&self, table: &str, pk: &str) -> io::Result<Option<Row>> {
-        let offset = match self.index.get(table).and_then(|m| m.get(pk)) {
-            Some(&o) => o,
+        let (offset, end) = match self.index.get(table).and_then(|m| m.get(pk)) {
+            Some(&(start, end)) => (start, end),
             None => return Ok(None),
         };
+        let length = usize::try_from(end - offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SSTable record too large"))?;
         let mut file = File::open(&self.path)?;
         file.seek(SeekFrom::Start(offset))?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
+        let mut buf = vec![0; length];
+        file.read_exact(&mut buf)?;
         let mut off = 0usize;
         let _ = read_str(&buf, &mut off);
         let _ = read_str(&buf, &mut off);
