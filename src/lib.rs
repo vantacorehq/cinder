@@ -137,9 +137,7 @@ impl Database {
             .collect();
         run_files.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
         for entry in run_files {
-            if let Ok(sst) = SSTable::open(entry.path()) {
-                runs.push(sst);
-            }
+            runs.push(SSTable::open(entry.path())?);
         }
 
         Ok(Self {
