@@ -119,6 +119,9 @@ fn parse_create_table(s: &str) -> Result<Statement, String> {
     let rest = s["CREATE TABLE".len()..].trim();
     let (name, cols_part) = split_paren(rest)?;
     let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("table name required".into());
+    }
     let mut columns = Vec::new();
     for part in cols_part.split(',') {
         let part = part.trim();
@@ -136,8 +139,9 @@ fn parse_create_table(s: &str) -> Result<Statement, String> {
             "REAL" | "FLOAT" | "DOUBLE" => crate::catalog::ColumnType::Real,
             other => return Err(format!("unknown type '{}'", other)),
         };
-        let primary_key = tokens.iter().any(|t| t.eq_ignore_ascii_case("PRIMARY"))
-            || tokens.iter().any(|t| t.eq_ignore_ascii_case("KEY"));
+        let primary_key = tokens.windows(2).any(|pair| {
+            pair[0].eq_ignore_ascii_case("PRIMARY") && pair[1].eq_ignore_ascii_case("KEY")
+        });
         columns.push(crate::catalog::Column {
             name: cname,
             ty,
@@ -146,6 +150,13 @@ fn parse_create_table(s: &str) -> Result<Statement, String> {
     }
     if columns.is_empty() {
         return Err("table must have at least one column".into());
+    }
+    let mut names = std::collections::HashSet::new();
+    if columns.iter().any(|column| !names.insert(column.name.to_ascii_lowercase())) {
+        return Err("duplicate column name".into());
+    }
+    if columns.iter().filter(|column| column.primary_key).count() > 1 {
+        return Err("table may have only one primary key".into());
     }
     if !columns.iter().any(|c| c.primary_key) {
         if let Some(c) = columns.iter_mut().find(|c| {
