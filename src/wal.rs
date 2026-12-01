@@ -204,7 +204,7 @@ fn decode_body(body: &[u8]) -> Option<WalRecord> {
     }
     let tag = body[0];
     let mut off = 1usize;
-    match tag {
+    let record = match tag {
         1 => {
             let id = read_u64(body, off)?;
             Some(WalRecord::Begin { txn_id: id })
@@ -273,7 +273,8 @@ fn decode_body(body: &[u8]) -> Option<WalRecord> {
             })
         }
         _ => None,
-    }
+    };
+    if off == body.len() { record } else { None }
 }
 
 pub struct Wal {
