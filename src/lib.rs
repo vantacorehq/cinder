@@ -783,7 +783,7 @@ mod tests {
             .unwrap();
         let file = fs::OpenOptions::new().write(true).open(run.path()).unwrap();
         file.set_len(2).unwrap();
-        assert_eq!(Database::open(&dir).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(Database::open(&dir).err().unwrap().kind(), io::ErrorKind::InvalidData);
         let _ = fs::remove_dir_all(&dir);
     }
 
