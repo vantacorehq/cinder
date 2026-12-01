@@ -91,6 +91,9 @@ impl Catalog {
         for _ in 0..n {
             let name = read_str(&buf, &mut off)?;
             let ncols = read_u32(&buf, &mut off)? as usize;
+            if ncols > buf.len().saturating_sub(off) / 6 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid catalog column count"));
+            }
             let mut columns = Vec::with_capacity(ncols);
             for _ in 0..ncols {
                 let cname = read_str(&buf, &mut off)?;
@@ -115,6 +118,9 @@ impl Catalog {
                 });
             }
             let nidx = read_u32(&buf, &mut off)? as usize;
+            if nidx > buf.len().saturating_sub(off) / 8 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid catalog index count"));
+            }
             let mut indexes = Vec::with_capacity(nidx);
             for _ in 0..nidx {
                 let iname = read_str(&buf, &mut off)?;
@@ -132,6 +138,9 @@ impl Catalog {
                     indexes,
                 },
             );
+        }
+        if off != buf.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing bytes in catalog"));
         }
         Ok(Self { tables })
     }
@@ -157,7 +166,7 @@ fn read_str(buf: &[u8], off: &mut usize) -> io::Result<String> {
     if *off + len > buf.len() {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "catalog str"));
     }
-    let s = String::from_utf8_lossy(&buf[*off..*off + len]).into_owned();
+    let s = String::from_utf8(buf[*off..*off + len].to_vec()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in catalog"))?;
     *off += len;
     Ok(s)
 }
