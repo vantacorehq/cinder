@@ -46,8 +46,9 @@ The binary starts an interactive SQL shell. Enter one statement per line and use
 - Primary key is required (first `INTEGER` column becomes primary key if none is marked).
 - A batch of writes inside a transaction is applied atomically on `COMMIT`.
 - `ROLLBACK` discards the buffer; the WAL records the abort.
-- After a crash, open again — the WAL is replayed, incomplete frames are ignored.
+- After a crash, open again — the WAL is replayed, incomplete frames are ignored. If an append/sync rollback is uncertain, the WAL handle is poisoned and rejects writes until recovery succeeds.
 - `checkpoint()` flushes memtables and truncates the WAL once the data is in sorted runs.
+- One process owns a database directory; file locking across processes is not implemented.
 
 ## What it is not
 
