@@ -435,24 +435,19 @@ impl Database {
             }
             Statement::Delete { table, where_clause } => {
                 let keys = self.collect_keys(&table, &where_clause)?;
-                let mut count = 0;
-                for pk in keys {
-                    if let Some(ref mut txn) = self.active {
-                        txn.operations.push(TxnOp::Delete { table: table.clone(), pk: pk.clone() });
-                        count += 1;
-                        continue;
-                    }
-                    self.wal.append(&WalRecord::Delete {
+                let count = keys.len();
+                let operations: Vec<TxnOp> = keys
+                    .into_iter()
+                    .map(|pk| TxnOp::Delete {
                         table: table.clone(),
-                        pk: pk.clone(),
-                    })?;
-                    if let Some(mt) = self.memtables.get_mut(&table) {
-                        mt.remove(&pk);
-                    }
-                    self.tombstones.entry(table.clone()).or_default().insert(pk);
-                    count += 1;
+                        pk,
+                    })
+                    .collect();
+                if let Some(txn) = self.active.as_mut() {
+                    txn.operations.extend(operations);
+                } else {
+                    self.commit_autocommit_operations(operations)?;
                 }
-                self.maybe_flush()?;
                 Ok(count)
             }
             Statement::Update {
@@ -464,7 +459,7 @@ impl Database {
                 let schema = self.catalog.tables.get(&table).cloned().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, format!("table '{}' not found", table))
                 })?;
-                let mut count = 0;
+                let mut operations = Vec::with_capacity(keys.len());
                 for pk in keys {
                     let mut row = self
                         .get_row(&table, &pk)?
@@ -478,24 +473,15 @@ impl Database {
                         validate_value(&schema.columns[idx].ty, val, false)?;
                         row[idx] = val.clone();
                     }
-                    if let Some(ref mut txn) = self.active {
-                        txn.operations.push(TxnOp::Put { table: table.clone(), pk, row });
-                        count += 1;
-                        continue;
-                    }
-                    self.wal.append(&WalRecord::Put {
-                        table: table.clone(),
-                        pk: pk.clone(),
-                        row: row.clone(),
-                    })?;
-                    self.tombstones.entry(table.clone()).or_default().remove(&pk);
-                    self.memtables
-                        .entry(table.clone())
-                        .or_default()
-                        .insert(pk, row);
-                    count += 1;
+                    validate_row(&schema, &row)?;
+                    operations.push(TxnOp::Put { table: table.clone(), pk, row });
                 }
-                self.maybe_flush()?;
+                let count = operations.len();
+                if let Some(txn) = self.active.as_mut() {
+                    txn.operations.extend(operations);
+                } else {
+                    self.commit_autocommit_operations(operations)?;
+                }
                 Ok(count)
             }
             Statement::Select { .. } => {
