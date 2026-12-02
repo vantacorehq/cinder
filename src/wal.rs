@@ -286,6 +286,7 @@ fn decode_body(body: &[u8]) -> Option<WalRecord> {
 
 pub struct Wal {
     file: File,
+    poisoned: bool,
 }
 
 impl Wal {
@@ -296,27 +297,51 @@ impl Wal {
             .create(true)
             .truncate(false)
             .open(path)?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            poisoned: false,
+        })
     }
 
     pub fn append(&mut self, rec: &WalRecord) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other("WAL handle is poisoned; recover before writing"));
+        }
         let frame = encode_record(rec);
         let start = self.file.seek(SeekFrom::End(0))?;
         if let Err(error) = self.file.write_all(&frame).and_then(|_| self.file.sync_data()) {
-            // Roll back a partial append in the current process. Crash-time
-            // partial writes are repaired by recover() on the next open.
-            let _ = self.file.set_len(start);
-            let _ = self.file.sync_data();
+            // Roll back and durably sync the truncation before allowing reuse.
+            // If rollback is uncertain, reject later writes until recover().
+            let rollback = self
+                .file
+                .set_len(start)
+                .and_then(|_| self.file.sync_data())
+                .and_then(|_| self.file.seek(SeekFrom::Start(start)).map(|_| ()));
+            if rollback.is_err() {
+                self.poisoned = true;
+            }
             return Err(error);
         }
         Ok(())
     }
 
     pub fn sync(&mut self) -> io::Result<()> {
-        self.file.sync_data()
+        if self.poisoned {
+            return Err(io::Error::other("WAL handle is poisoned; recover before syncing"));
+        }
+        if let Err(error) = self.file.sync_data() {
+            self.poisoned = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     pub fn recover(&mut self) -> io::Result<Vec<WalRecord>> {
+        self.poisoned = true;
         self.file.seek(SeekFrom::Start(0))?;
         let mut buf = Vec::new();
         self.file.read_to_end(&mut buf)?;
@@ -360,12 +385,17 @@ impl Wal {
             self.file.set_len(off as u64)?;
             self.file.sync_data()?;
         }
+        self.file.seek(SeekFrom::End(0))?;
+        self.poisoned = false;
         Ok(out)
     }
 
     pub fn truncate(&mut self) -> io::Result<()> {
+        self.poisoned = true;
         self.file.set_len(0)?;
         self.file.sync_data()?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.poisoned = false;
         Ok(())
     }
 }
