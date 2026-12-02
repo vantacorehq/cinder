@@ -449,4 +449,52 @@ mod tests {
         invalid_string.extend_from_slice(&0u32.to_le_bytes());
         assert!(decode_body(&invalid_string).is_none());
     }
+
+    fn temp_wal_path(label: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("cinder-wal-{label}-{}-{nonce}.wal", std::process::id()))
+    }
+
+    #[test]
+    fn recovery_rejects_complete_corrupt_frames_without_truncating() {
+        let path = temp_wal_path("corrupt");
+        let mut wal = Wal::open(&path).unwrap();
+        wal.append(&WalRecord::Begin { txn_id: 17 }).unwrap();
+        drop(wal);
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        let damaged_len = std::fs::metadata(&path).unwrap().len();
+
+        let mut wal = Wal::open(&path).unwrap();
+        let error = wal.recover().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(wal.is_poisoned());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), damaged_len);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recovery_truncates_only_an_incomplete_final_frame() {
+        let path = temp_wal_path("torn");
+        let mut wal = Wal::open(&path).unwrap();
+        wal.append(&WalRecord::Begin { txn_id: 18 }).unwrap();
+        drop(wal);
+        let good_len = std::fs::metadata(&path).unwrap().len();
+
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&[1, 2]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let mut wal = Wal::open(&path).unwrap();
+        assert_eq!(wal.recover().unwrap().len(), 1);
+        assert!(!wal.is_poisoned());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len);
+        let _ = std::fs::remove_file(&path);
+    }
 }
