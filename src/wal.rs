@@ -359,13 +359,20 @@ impl Wal {
             if remaining < 4 {
                 break;
             }
-            let len = read_u32(&buf, off).ok_or_else(|| invalid_wal("invalid WAL length prefix"))? as usize;
+            let len = read_u32(&buf, off)
+                .ok_or_else(|| invalid_wal("invalid WAL length prefix"))? as usize;
             if len == 0 || len > MAX_WAL_RECORD_BYTES {
                 return Err(invalid_wal("WAL record length is outside supported bounds"));
             }
-            let body_start = off.checked_add(4).ok_or_else(|| invalid_wal("WAL offset overflow"))?;
-            let body_end = body_start.checked_add(len).ok_or_else(|| invalid_wal("WAL length overflow"))?;
-            let frame_end = body_end.checked_add(4).ok_or_else(|| invalid_wal("WAL frame overflow"))?;
+            let body_start = off
+                .checked_add(4)
+                .ok_or_else(|| invalid_wal("WAL offset overflow"))?;
+            let body_end = body_start
+                .checked_add(len)
+                .ok_or_else(|| invalid_wal("WAL length overflow"))?;
+            let frame_end = body_end
+                .checked_add(4)
+                .ok_or_else(|| invalid_wal("WAL frame overflow"))?;
             if frame_end > buf.len() {
                 break;
             }
@@ -455,7 +462,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("cinder-wal-{label}-{}-{nonce}.wal", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "cinder-wal-{label}-{}-{nonce}.wal",
+            std::process::id()
+        ))
     }
 
     #[test]
