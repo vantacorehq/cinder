@@ -353,6 +353,10 @@ impl Wal {
         self.poisoned
     }
 
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
     pub fn recover(&mut self) -> io::Result<Vec<WalRecord>> {
         self.poisoned = true;
         self.file.seek(SeekFrom::Start(0))?;
