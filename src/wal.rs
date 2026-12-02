@@ -314,6 +314,13 @@ impl Wal {
             return Err(io::Error::other("WAL handle is poisoned; recover before writing"));
         }
         let frame = encode_record(rec);
+        let record_len = frame.len().saturating_sub(8);
+        if record_len == 0 || record_len > MAX_WAL_RECORD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WAL record exceeds the configured size limit",
+            ));
+        }
         let start = self.file.seek(SeekFrom::End(0))?;
         if let Err(error) = self.file.write_all(&frame).and_then(|_| self.file.sync_data()) {
             // Roll back and durably sync the truncation before allowing reuse.
