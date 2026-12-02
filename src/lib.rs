@@ -199,46 +199,34 @@ impl Database {
         Ok(TxnId(id))
     }
 
-    /// Commit the current transaction.
-    pub fn commit(&mut self) -> io::Result<()> {
-        let mut txn = self
-            .active
-            .take()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no active transaction"))?;
-        if txn.state != TxnState::Open {
-            self.active = Some(txn);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "transaction is not open",
-            ));
+    fn write_transaction_records(
+        &mut self,
+        txn_id: u64,
+        operations: &[TxnOp],
+        include_begin: bool,
+    ) -> io::Result<()> {
+        if include_begin {
+            self.wal.append(&WalRecord::Begin { txn_id })?;
         }
-
-        let write_result = (|| {
-            for operation in &txn.operations {
-                match operation {
-                    TxnOp::Put { table, pk, row } => self.wal.append(&WalRecord::Put {
-                        table: table.clone(),
-                        pk: pk.clone(),
-                        row: row.clone(),
-                    })?,
-                    TxnOp::Delete { table, pk } => self.wal.append(&WalRecord::Delete {
-                        table: table.clone(),
-                        pk: pk.clone(),
-                    })?,
-                }
+        for operation in operations {
+            match operation {
+                TxnOp::Put { table, pk, row } => self.wal.append(&WalRecord::Put {
+                    table: table.clone(),
+                    pk: pk.clone(),
+                    row: row.clone(),
+                })?,
+                TxnOp::Delete { table, pk } => self.wal.append(&WalRecord::Delete {
+                    table: table.clone(),
+                    pk: pk.clone(),
+                })?,
             }
-            self.wal.append(&WalRecord::Commit { txn_id: txn.id })?;
-            self.wal.sync()
-        })();
-
-        if let Err(error) = write_result {
-            // No in-memory mutation is published until the commit marker is
-            // durable. Keep the transaction available for explicit rollback.
-            self.active = Some(txn);
-            return Err(error);
         }
+        self.wal.append(&WalRecord::Commit { txn_id })?;
+        self.wal.sync()
+    }
 
-        for operation in &txn.operations {
+    fn apply_transaction_operations(&mut self, operations: &[TxnOp]) {
+        for operation in operations {
             match operation {
                 TxnOp::Put { table, pk, row } => {
                     self.tombstones.entry(table.clone()).or_default().remove(pk);
@@ -255,9 +243,45 @@ impl Database {
                 }
             }
         }
+    }
+
+    fn commit_autocommit_operations(&mut self, operations: Vec<TxnOp>) -> io::Result<()> {
+        if operations.is_empty() {
+            return Ok(());
+        }
+        let txn_id = self.next_txn;
+        self.next_txn = txn_id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("transaction id space exhausted"))?;
+        self.write_transaction_records(txn_id, &operations, true)?;
+        self.apply_transaction_operations(&operations);
+        self.maybe_flush()
+    }
+
+    /// Commit the current transaction.
+    pub fn commit(&mut self) -> io::Result<()> {
+        let mut txn = self
+            .active
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no active transaction"))?;
+        if txn.state != TxnState::Open {
+            self.active = Some(txn);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "transaction is not open",
+            ));
+        }
+
+        if let Err(error) = self.write_transaction_records(txn.id, &txn.operations, false) {
+            // No in-memory mutation is published until the commit marker is
+            // durable. Keep the transaction available for explicit rollback.
+            self.active = Some(txn);
+            return Err(error);
+        }
+
+        self.apply_transaction_operations(&txn.operations);
         txn.state = TxnState::Committed;
-        self.maybe_flush()?;
-        Ok(())
+        self.maybe_flush()
     }
 
     /// Roll back the current transaction.
