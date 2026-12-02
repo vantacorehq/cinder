@@ -1001,6 +1001,44 @@ mod tests {
     }
 
     #[test]
+    fn autocommit_multirow_update_and_delete_replay_as_complete_transactions() {
+        let dir = tmp_dir();
+        {
+            let mut db = Database::open(&dir).unwrap();
+            db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, score INTEGER)")
+                .unwrap();
+            db.execute("INSERT INTO users VALUES (1, 10)").unwrap();
+            db.execute("INSERT INTO users VALUES (2, 20)").unwrap();
+
+            assert_eq!(db.execute("UPDATE users SET score = 99").unwrap(), 2);
+            let updated = db.query("SELECT score FROM users").unwrap();
+            assert_eq!(
+                updated,
+                vec![vec![Value::Integer(99)], vec![Value::Integer(99)]]
+            );
+
+            assert_eq!(db.execute("DELETE FROM users WHERE score = 99").unwrap(), 2);
+            assert!(db.query("SELECT id FROM users").unwrap().is_empty());
+
+            let records = db.wal.recover().unwrap();
+            let begins = records
+                .iter()
+                .filter(|record| matches!(record, WalRecord::Begin { .. }))
+                .count();
+            let commits = records
+                .iter()
+                .filter(|record| matches!(record, WalRecord::Commit { .. }))
+                .count();
+            assert_eq!(begins, 2);
+            assert_eq!(commits, 2);
+        }
+
+        let mut reopened = Database::open(&dir).unwrap();
+        assert!(reopened.query("SELECT id FROM users").unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn transaction_preserves_delete_then_insert_order() {
         let dir = tmp_dir();
         let mut db = Database::open(&dir).unwrap();
