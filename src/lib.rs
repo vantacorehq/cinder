@@ -257,8 +257,10 @@ impl Database {
             // If the failure was a validation/encoding error rather than an
             // I/O failure, close the durable Begin with Abort so later
             // autocommit records are not mistaken for part of this transaction.
-            if !self.wal.is_poisoned() {
-                let _ = self.wal.append(&WalRecord::Abort { txn_id });
+            if !self.wal.is_poisoned()
+                && self.wal.append(&WalRecord::Abort { txn_id }).is_err()
+            {
+                self.wal.poison();
             }
             return Err(error);
         }
@@ -299,10 +301,12 @@ impl Database {
             .take()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no active transaction"))?;
         if let Err(error) = self.wal.append(&WalRecord::Abort { txn_id: txn.id }) {
+            if !self.wal.is_poisoned() {
+                self.wal.poison();
+            }
             self.active = Some(txn);
             return Err(error);
         }
-        self.wal.sync()?;
         txn.state = TxnState::Aborted;
         Ok(())
     }
