@@ -253,7 +253,15 @@ impl Database {
         self.next_txn = txn_id
             .checked_add(1)
             .ok_or_else(|| io::Error::other("transaction id space exhausted"))?;
-        self.write_transaction_records(txn_id, &operations, true)?;
+        if let Err(error) = self.write_transaction_records(txn_id, &operations, true) {
+            // If the failure was a validation/encoding error rather than an
+            // I/O failure, close the durable Begin with Abort so later
+            // autocommit records are not mistaken for part of this transaction.
+            if !self.wal.is_poisoned() {
+                let _ = self.wal.append(&WalRecord::Abort { txn_id });
+            }
+            return Err(error);
+        }
         self.apply_transaction_operations(&operations);
         self.maybe_flush()
     }
@@ -997,6 +1005,34 @@ mod tests {
 
         let mut db = Database::open(&dir).unwrap();
         assert!(db.query("SELECT id FROM t WHERE id = 1").unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_autocommit_transaction_is_aborted_before_later_records() {
+        let dir = tmp_dir();
+        {
+            let mut db = Database::open(&dir).unwrap();
+            let oversized = Value::Text("x".repeat(17 * 1024 * 1024));
+            let operations = vec![TxnOp::Put {
+                table: "users".into(),
+                pk: "1".into(),
+                row: vec![Value::Integer(1), oversized],
+            }];
+            assert!(db.commit_autocommit_operations(operations).is_err());
+            assert!(!db.wal.is_poisoned());
+
+            db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+                .unwrap();
+            db.execute("INSERT INTO users VALUES (1, 'after-abort')")
+                .unwrap();
+        }
+
+        let mut reopened = Database::open(&dir).unwrap();
+        let rows = reopened
+            .query("SELECT name FROM users WHERE id = 1")
+            .unwrap();
+        assert_eq!(rows, vec![vec![Value::Text("after-abort".into())]]);
         let _ = fs::remove_dir_all(&dir);
     }
 
