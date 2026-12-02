@@ -1,7 +1,7 @@
 //! Length-prefixed CRC32 write-ahead log.
 //!
 //! Every durable mutation is appended as a framed record and synced.
-//! Recovery stops on CRC mismatch or truncated tail.
+//! Recovery rejects complete corrupt frames and truncates an incomplete final frame.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
