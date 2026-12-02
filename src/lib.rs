@@ -690,10 +690,15 @@ fn apply_wal_record(
         }
         WalRecord::CreateIndex { name, table, column } => {
             if let Some(t) = catalog.tables.get_mut(table) {
-                t.indexes.push(IndexDef {
-                    name: name.clone(),
-                    column: column.clone(),
-                });
+                // The catalog may already contain this DDL if the process
+                // saved it before crashing but had not checkpointed the WAL.
+                // Replay must therefore be idempotent.
+                if !t.indexes.iter().any(|index| index.name == *name) {
+                    t.indexes.push(IndexDef {
+                        name: name.clone(),
+                        column: column.clone(),
+                    });
+                }
             }
         }
         WalRecord::Begin { .. } | WalRecord::Commit { .. } | WalRecord::Abort { .. } => {}
@@ -849,6 +854,24 @@ mod tests {
         let rows = db.query("SELECT name FROM t WHERE id = 7").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], Value::Text("recovered".into()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_index_replay_is_idempotent_when_catalog_was_saved() {
+        let dir = tmp_dir();
+        {
+            let mut db = Database::open(&dir).unwrap();
+            db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT)").unwrap();
+            db.checkpoint().unwrap();
+            db.execute("CREATE INDEX idx_email ON users (email)").unwrap();
+        }
+
+        let db = Database::open(&dir).unwrap();
+        let indexes = &db.catalog.tables["users"].indexes;
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].name, "idx_email");
+        assert_eq!(indexes[0].column, "email");
         let _ = fs::remove_dir_all(&dir);
     }
 
