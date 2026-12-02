@@ -248,7 +248,11 @@ fn decode_body(body: &[u8]) -> Option<WalRecord> {
                     _ => return None,
                 };
                 off += 1;
-                let pk = *body.get(off)? == 1;
+                let pk = match *body.get(off)? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
                 off += 1;
                 columns.push(crate::catalog::Column {
                     name: cname,
@@ -387,6 +391,17 @@ mod tests {
                 _ => panic!("transaction marker changed during WAL roundtrip"),
             }
         }
+    }
+
+    #[test]
+    fn decoder_rejects_non_boolean_primary_key_marker() {
+        let mut body = vec![6];
+        encode_str("accounts", &mut body);
+        body.extend_from_slice(&1u32.to_le_bytes());
+        encode_str("id", &mut body);
+        body.push(1); // Integer column type
+        body.push(2); // Only 0 and 1 are valid boolean encodings.
+        assert!(decode_body(&body).is_none());
     }
 
     #[test]
