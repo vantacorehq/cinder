@@ -152,6 +152,13 @@ impl Database {
         })
     }
 
+    /// Whether a failed WAL rollback or sync has made this handle unsafe to write.
+    ///
+    /// Reopen the database to recover the WAL before attempting further writes.
+    pub fn is_poisoned(&self) -> bool {
+        self.wal.is_poisoned()
+    }
+
     /// Execute a single SQL statement (DDL, DML, or transaction control).
     pub fn execute(&mut self, sql: &str) -> io::Result<usize> {
         let stmt = parse(sql).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
