@@ -10,6 +10,12 @@ use std::path::Path;
 use crate::catalog::Table;
 use crate::sql::{Row, Value};
 
+const MAX_WAL_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+fn invalid_wal(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -347,40 +353,35 @@ impl Wal {
         self.file.read_to_end(&mut buf)?;
         let mut out = Vec::new();
         let mut off = 0usize;
-        while off.checked_add(8).is_some_and(|end| end <= buf.len()) {
-            let len = match read_u32(&buf, off) {
-                Some(n) => n as usize,
-                None => break,
-            };
-            let body_start = match off.checked_add(4) {
-                Some(value) => value,
-                None => break,
-            };
-            let body_end = match body_start.checked_add(len) {
-                Some(value) => value,
-                None => break,
-            };
-            let frame_end = match body_end.checked_add(4) {
-                Some(value) if value <= buf.len() => value,
-                _ => break,
-            };
-            let stored_crc = match read_u32(&buf, body_end) {
-                Some(value) => value,
-                None => break,
-            };
-            let body = &buf[body_start..body_end];
-            if crc32(body) != stored_crc {
+        while off < buf.len() {
+            let remaining = buf.len() - off;
+            // A short length prefix or an incomplete frame is a torn tail.
+            if remaining < 4 {
                 break;
             }
-            let Some(record) = decode_body(body) else {
+            let len = read_u32(&buf, off).ok_or_else(|| invalid_wal("invalid WAL length prefix"))? as usize;
+            if len == 0 || len > MAX_WAL_RECORD_BYTES {
+                return Err(invalid_wal("WAL record length is outside supported bounds"));
+            }
+            let body_start = off.checked_add(4).ok_or_else(|| invalid_wal("WAL offset overflow"))?;
+            let body_end = body_start.checked_add(len).ok_or_else(|| invalid_wal("WAL length overflow"))?;
+            let frame_end = body_end.checked_add(4).ok_or_else(|| invalid_wal("WAL frame overflow"))?;
+            if frame_end > buf.len() {
                 break;
-            };
+            }
+            let stored_crc = read_u32(&buf, body_end).ok_or_else(|| invalid_wal("missing WAL checksum"))?;
+            let body = &buf[body_start..body_end];
+            if crc32(body) != stored_crc {
+                return Err(invalid_wal("WAL checksum mismatch"));
+            }
+            let record = decode_body(body).ok_or_else(|| invalid_wal("invalid WAL record payload"))?;
             out.push(record);
             off = frame_end;
         }
 
-        // Never append behind an invalid or torn frame: doing so would make
-        // every later record unreachable on the next recovery pass.
+        // Only an incomplete final frame may be discarded. A complete frame
+        // with an invalid checksum or payload is corruption and is preserved
+        // on disk so recovery cannot silently lose committed records.
         if off < buf.len() {
             self.file.set_len(off as u64)?;
             self.file.sync_data()?;
