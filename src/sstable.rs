@@ -4,9 +4,12 @@
 //! (table, pk). Used after memtable flush.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 use crate::sql::{Row, Value};
 
@@ -55,27 +58,55 @@ impl SSTable {
         memtables: &BTreeMap<String, BTreeMap<String, Row>>,
     ) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        let mut index: BTreeMap<String, BTreeMap<String, (u64, u64)>> = BTreeMap::new();
-        for (table, rows) in memtables {
-            for (pk, row) in rows {
-                let offset = file.stream_position()?;
-                write_str(&mut file, table)?;
-                write_str(&mut file, pk)?;
-                write_row(&mut file, row)?;
-                let end = file.stream_position()?;
-                index
-                    .entry(table.clone())
-                    .or_default()
-                    .insert(pk.clone(), (offset, end));
-            }
+        if fs::symlink_metadata(&path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "SSTable destination already exists",
+            ));
         }
-        file.sync_all()?;
-        let parent = path.parent().filter(|directory| !directory.as_os_str().is_empty())
+        let parent = path
+            .parent()
+            .filter(|directory| !directory.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SSTable path has no file name"))?
+            .to_string_lossy();
+        let (temporary_path, mut file) = create_temporary_file(parent, &file_name)?;
+
+        let build_result = (|| -> io::Result<BTreeMap<String, BTreeMap<String, (u64, u64)>>> {
+            let mut index: BTreeMap<String, BTreeMap<String, (u64, u64)>> = BTreeMap::new();
+            for (table, rows) in memtables {
+                for (pk, row) in rows {
+                    let offset = file.stream_position()?;
+                    write_str(&mut file, table)?;
+                    write_str(&mut file, pk)?;
+                    write_row(&mut file, row)?;
+                    let end = file.stream_position()?;
+                    index
+                        .entry(table.clone())
+                        .or_default()
+                        .insert(pk.clone(), (offset, end));
+                }
+            }
+            file.sync_all()?;
+            Ok(index)
+        })();
+
+        let index = match build_result {
+            Ok(index) => index,
+            Err(error) => {
+                drop(file);
+                let _ = fs::remove_file(&temporary_path);
+                return Err(error);
+            }
+        };
+        drop(file);
+
+        if let Err(error) = fs::rename(&temporary_path, &path) {
+            let _ = fs::remove_file(&temporary_path);
+            return Err(error);
+        }
         File::open(parent)?.sync_all()?;
         Ok(Self { path, index })
     }
@@ -112,6 +143,30 @@ impl SSTable {
         }
         Ok(out)
     }
+}
+
+fn create_temporary_file(parent: &Path, file_name: &str) -> io::Result<(PathBuf, File)> {
+    for _ in 0..128 {
+        let id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let temporary_path = parent.join(format!(
+            ".{file_name}.{}.{}.tmp",
+            std::process::id(),
+            id
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+        {
+            Ok(file) => return Ok((temporary_path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not reserve a unique SSTable temporary file",
+    ))
 }
 
 fn write_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
@@ -197,4 +252,59 @@ fn read_row(buf: &[u8], off: &mut usize) -> Option<Row> {
         row.push(read_value(buf, off)?);
     }
     Some(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("cinder-sstable-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn sample_memtables() -> BTreeMap<String, BTreeMap<String, Row>> {
+        let mut rows = BTreeMap::new();
+        rows.insert(
+            "key-1".to_string(),
+            vec![Value::Integer(7), Value::Text("durable".to_string())],
+        );
+        BTreeMap::from([("items".to_string(), rows)])
+    }
+
+    #[test]
+    fn build_publishes_a_complete_sstable_and_removes_temporary_file() {
+        let dir = temp_dir();
+        let path = dir.join("run-0001.sst");
+        let table = SSTable::build(&path, &sample_memtables()).unwrap();
+        assert_eq!(
+            table.get("items", "key-1").unwrap(),
+            Some(vec![Value::Integer(7), Value::Text("durable".to_string())])
+        );
+        let files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, vec![std::ffi::OsString::from("run-0001.sst")]);
+        drop(table);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn build_does_not_overwrite_an_existing_sstable() {
+        let dir = temp_dir();
+        let path = dir.join("run-0001.sst");
+        fs::write(&path, b"existing").unwrap();
+        let error = SSTable::build(&path, &sample_memtables()).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
