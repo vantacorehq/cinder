@@ -11,20 +11,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
+type SstIndex = BTreeMap<String, BTreeMap<String, (u64, u64)>>;
+
 use crate::sql::{Row, Value};
 
 pub struct SSTable {
     path: PathBuf,
     /// In-memory index for the current process: table → (pk → byte range).
     /// Rebuilt on open. Fine for demo-scale data.
-    index: BTreeMap<String, BTreeMap<String, (u64, u64)>>,
+    index: SstIndex,
 }
 
 impl SSTable {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
-        let mut index: BTreeMap<String, BTreeMap<String, (u64, u64)>> = BTreeMap::new();
+        let mut index: SstIndex = BTreeMap::new();
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
         let mut off = 0usize;
@@ -74,7 +76,7 @@ impl SSTable {
             .to_string_lossy();
         let (temporary_path, mut file) = create_temporary_file(parent, &file_name)?;
 
-        let build_result = (|| -> io::Result<BTreeMap<String, BTreeMap<String, (u64, u64)>>> {
+        let build_result = (|| -> io::Result<SstIndex> {
             let mut index: BTreeMap<String, BTreeMap<String, (u64, u64)>> = BTreeMap::new();
             for (table, rows) in memtables {
                 for (pk, row) in rows {
