@@ -22,3 +22,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test all targets
         run: cargo test --all-targets
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        run: |
+          cargo generate-lockfile
+          cargo audit --deny warnings
